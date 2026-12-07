@@ -13,6 +13,14 @@ const router = express.Router();
 // Each entry expires after 60 seconds
 const oauthCodeStore = {};
 
+// Purge expired (unused) codes so the store can't grow without bound
+setInterval(() => {
+    const now = Date.now();
+    for (const code of Object.keys(oauthCodeStore)) {
+        if (oauthCodeStore[code].expiresAt < now) delete oauthCodeStore[code];
+    }
+}, 60_000).unref();
+
 // --- Helper to generate JWT token ---
 const generateToken = (id) => {
     return jwt.sign({ id }, process.env.JWT_SECRET, {
@@ -136,10 +144,10 @@ router.post('/token-exchange', (req, res) => {
 // PUT /api/auth/username
 router.put('/username', protect, async (req, res) => {
     try {
-        const { username } = req.body;
-        
-        if (!username || username.trim().length < 3) {
-            return res.status(400).json({ success: false, message: 'Username must be at least 3 characters long.' });
+        const { username } = req.body || {};
+
+        if (typeof username !== 'string' || !/^[A-Za-z0-9_. -]{3,20}$/.test(username.trim())) {
+            return res.status(400).json({ success: false, message: 'Username must be 3-20 characters (letters, numbers, spaces, . _ -).' });
         }
 
         // Check if username is already taken by someone else
@@ -163,6 +171,9 @@ router.put('/username', protect, async (req, res) => {
             }
         });
     } catch (err) {
+        if (err && err.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Username is already taken.' });
+        }
         console.error('Update username error:', err);
         res.status(500).json({ success: false, message: 'Server error while updating username.' });
     }

@@ -8,10 +8,7 @@ const path = require('path');
 const { Server } = require("socket.io");
 const jwt = require('jsonwebtoken');
 
-// +++ ADD these lines +++
-const session = require('express-session'); // Import express-session
-const passport = require('passport'); // Import passport
-// +++ END ADD +++
+const passport = require('passport');
 const User = require('./models/User'); // Assuming models/User.js exists
 const connectDB = require('./config/db'); // Assuming config/db.js exists
 // +++ ADD this line +++ (If not already importing routes separately)
@@ -20,6 +17,13 @@ const authRoutes = require('./routes/auth'); // Import auth routes
 
 
 dotenv.config();
+
+// Fail fast: never run with a missing/guessable signing secret
+if (!process.env.JWT_SECRET) {
+    console.error('FATAL: JWT_SECRET is not set. Set it in your environment (.env locally, Render dashboard in production).');
+    process.exit(1);
+}
+
 connectDB();
 
 const app = express();
@@ -52,30 +56,10 @@ app.use(express.static(staticPath));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// +++ ADD Session and Passport Middleware HERE (Order Matters!) +++
-// --- Session Configuration (BEFORE Passport and API Routes) ---
-app.use(session({
-    secret: process.env.SESSION_SECRET || 'fallback_super_secret_key_change_me', // Use env variable, provide a fallback
-    resave: false, // Don't save session if unmodified
-    saveUninitialized: false, // Don't create session until something stored
-    // Consider adding cookie settings for production (secure, httpOnly, sameSite)
-    // cookie: {
-    //    secure: process.env.NODE_ENV === 'production', // Requires HTTPS
-    //    httpOnly: true, // Prevent client-side JS access
-    //    sameSite: 'lax' // Adjust as needed ('strict', 'lax', 'none')
-    // }
-}));
-
-// --- Passport Middleware (AFTER Session) ---
-app.use(passport.initialize()); // Initialize Passport
-app.use(passport.session()); // Allow Passport to use express-session
-// +++ END ADD +++
-
-// +++ ADD Passport Configuration Loading HERE (AFTER Passport Middleware) +++
-// --- Passport Configuration (Import and Execute) ---
-// This line assumes you have created the 'config/passport.js' file
-require('./config/passport')(passport); // Pass the passport instance to your config file
-// +++ END ADD +++
+// --- Passport (stateless: JWT auth, Google routes use session: false) ---
+// express-session / passport.session() removed: not needed and MemoryStore leaks in production.
+app.use(passport.initialize());
+require('./config/passport')(passport);
 
 // --- In-memory store (Replace with Redis for production/scalability) ---
 const onlineUsers = {};
@@ -151,7 +135,10 @@ io.on('connection', (socket) => {
     socket.on('leave-room', ({ roomId } = {}) => handleLeaveRoom(socket, roomId));
    
     // +++ ADD Handler for Text Messages HERE +++
-    socket.on('send-message', ({ toId, message }) => {
+    socket.on('send-message', ({ toId, message } = {}) => {
+        if (typeof toId !== 'string' || typeof message !== 'string') return;
+        message = message.trim().slice(0, 1000);
+        if (!message) return;
         const senderId = socket.userId;
         const recipient = onlineUsers[toId]; // Find recipient in our store
 
@@ -218,10 +205,23 @@ function handleStartLooking(socket) {
 
 function handleStopLooking(socket) {
     const currentUser = onlineUsers[socket.userId];
-    if (currentUser && currentUser.isSearching) {
+    if (!currentUser) return;
+    if (currentUser.isSearching) {
         currentUser.isSearching = false;
         console.log(`[StopL] User ${currentUser.username} stopped looking.`);
         socket.emit('chat-ended', { reason: 'You stopped searching.' }); // Use chat-ended to trigger UI reset
+    } else if (currentUser.currentPeerId) {
+        // Matched but not yet (or no longer) connected: release the pairing on both sides
+        const peerId = currentUser.currentPeerId;
+        const peerUser = onlineUsers[peerId];
+        if (peerUser && peerUser.currentPeerId === socket.userId) {
+            peerUser.currentPeerId = null; peerUser.isSearching = false;
+            const peerSocket = io.sockets.sockets.get(peerUser.socketId);
+            if (peerSocket) peerSocket.emit('chat-ended', { reason: 'Partner left.' });
+        }
+        currentUser.currentPeerId = null;
+        console.log(`[StopL] User ${currentUser.username} released pairing with ${peerId}.`);
+        socket.emit('chat-ended', { reason: 'You stopped searching.' });
     }
 }
 
@@ -295,7 +295,7 @@ function findPeerFor(userId) {
     for (const id of Object.keys(onlineUsers)) {
         if (id === userId) continue;
         const candidate = onlineUsers[id];
-        if (candidate.isSearching && !candidate.currentPeerId) {
+        if (candidate && candidate.isSearching && !candidate.currentPeerId) {
             // Verify socket is actually connected
             const socketExists = io.sockets.sockets.get(candidate.socketId);
             if (!socketExists) {
@@ -317,8 +317,10 @@ function findPeerFor(userId) {
         for (const pId of candidates) { const pUser = onlineUsers[pId]; if (pUser.gender === currentUser.gender && (pUser.preference === 'any' || pUser.preference === currentUser.gender)) { fallbackMatchId = pId; console.log(`[Match] -> Found fallback: ${pUser.username}`); break; } }
     }
     const finalPeerId = preferredMatchId || fallbackMatchId;
-    if (finalPeerId) {
-        const peerUser = onlineUsers[finalPeerId];
+    // Re-validate both sides right before committing (guards against double-matching)
+    const finalPeer = finalPeerId ? onlineUsers[finalPeerId] : null;
+    if (finalPeer && finalPeer.isSearching && !finalPeer.currentPeerId && currentUser.isSearching && !currentUser.currentPeerId) {
+        const peerUser = finalPeer;
         currentUser.isSearching = false; currentUser.currentPeerId = finalPeerId;
         peerUser.isSearching = false; peerUser.currentPeerId = userId;
         const matchType = finalPeerId === preferredMatchId ? "Pref" : "Fall";
@@ -480,6 +482,6 @@ const PORT = process.env.PORT || 5001;
 server.listen(PORT, () => console.log(`Ã°Å¸Å¡â‚¬ Server ready on port ${PORT}`));
 
 // --- Graceful Shutdown ---
-process.on('unhandledRejection', (err, promise) => { console.error(`Unhandled Rejection: ${err?.message || err}`, err); server.close(() => process.exit(1)); });
+process.on('unhandledRejection', (err) => { console.error(`Unhandled Rejection: ${err?.message || err}`, err); }); // log only; don't drop every connected user
 process.on('SIGTERM', () => { console.log('SIGTERM received. Shutting down.'); server.close(() => { console.log('Server closed.'); process.exit(0); }); setTimeout(() => process.exit(1), 10000); });
 
